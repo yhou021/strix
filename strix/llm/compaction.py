@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelProvider, ModelTracing
+from openai import APIStatusError
+from openai import BadRequestError as OpenAIBadRequestError
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from strix.config import load_settings
@@ -35,12 +37,19 @@ _CHECKPOINT_TAG = "<conversation-checkpoint>"
 _TOOL_OUTPUT_MAX_CHARS = 2_000
 _MIN_ITEMS_TO_COMPACT = 6
 _HEAD_TRUNCATED_MARKER = "\n\n[... older conversation omitted to fit the summary request ...]\n\n"
+_ITEM_FRAMING_TOKENS = 16
+_IMAGE_BLOCK_TOKENS = 1_500
+_IMAGE_BLOCK_TYPES = frozenset({"input_image", "image_url", "output_image"})
+_SUMMARY_WINDOW_HEADROOM = 0.85
+_SUMMARY_PROMPT_SLACK_TOKENS = 512
+_OVERFLOW_STATUS_CODES = frozenset({400, 413, 422})
+_MAX_ERROR_CHAIN_DEPTH = 8
 
 
-# Providers that don't type overflow errors (OpenRouter maps every 400 to a
-# plain BadRequestError) leave only the message to go on, so we match it the way
-# LiteLLM's own checker does — but with rate-limit exclusions first, so a
-# throttling 429 is never mistaken for an overflow and sent into compaction.
+# Providers that don't type overflow errors (OpenRouter and self-hosted vLLM/OpenAI
+# endpoints raise a plain BadRequestError or 400/413/422 status error) leave only
+# the message to go on, so we match it the way LiteLLM's own checker does — with
+# rate-limit exclusions first, so a throttling 429 is never mistaken for an overflow.
 _OVERFLOW_EXCLUSIONS = (
     "rate limit",
     "too many requests",
@@ -57,6 +66,11 @@ _OVERFLOW_MARKERS = (
     "input length",
     "maximum prompt length",
     "reduce the length of the messages",
+    "reduce the length of the input",
+    "maximum context",
+    "exceeds the context",
+    "exceeds this limit",
+    "max_model_len",
     "too many tokens",
     "token limit exceeded",
     "request entity too large",
@@ -75,21 +89,49 @@ def _overflow_error_types() -> tuple[type[BaseException], type[BaseException]]:
     return ContextWindowExceededError, BadRequestError
 
 
-def is_context_overflow(exc: BaseException) -> bool:
-    """Whether ``exc`` is a model context-window-overflow error.
-
-    LiteLLM types most providers' overflow as ContextWindowExceededError, but its
-    OpenRouter branch raises a plain BadRequestError, so for that we fall back to
-    matching the provider message.
-    """
-    context_window_exceeded, bad_request = _overflow_error_types()
+def _is_single_overflow_error(
+    exc: BaseException,
+    context_window_exceeded: type[BaseException],
+    litellm_bad_request: type[BaseException],
+) -> bool:
     if isinstance(exc, context_window_exceeded):
         return True
-    if isinstance(exc, bad_request):
-        msg = str(exc).lower()
-        if any(x in msg for x in _OVERFLOW_EXCLUSIONS):
-            return False
-        return any(x in msg for x in _OVERFLOW_MARKERS)
+    is_candidate = isinstance(exc, (litellm_bad_request, OpenAIBadRequestError)) or (
+        isinstance(exc, APIStatusError)
+        and getattr(exc, "status_code", None) in _OVERFLOW_STATUS_CODES
+    )
+    if not is_candidate:
+        return False
+    msg = str(exc).lower()
+    if any(x in msg for x in _OVERFLOW_EXCLUSIONS):
+        return False
+    return any(x in msg for x in _OVERFLOW_MARKERS)
+
+
+def is_context_overflow(exc: BaseException) -> bool:
+    """Whether ``exc`` (or a wrapped cause/context) is a context-window overflow.
+
+    Handles both LiteLLM's typed ``ContextWindowExceededError`` / ``BadRequestError``
+    and native OpenAI SDK ``BadRequestError`` / 400/413/422 ``APIStatusError``
+    raised by OpenAI-compatible endpoints such as vLLM.
+    """
+    context_window_exceeded, litellm_bad_request = _overflow_error_types()
+    seen: set[int] = set()
+    stack: list[tuple[BaseException, int]] = [(exc, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if _is_single_overflow_error(current, context_window_exceeded, litellm_bad_request):
+            return True
+        if depth + 1 >= _MAX_ERROR_CHAIN_DEPTH:
+            continue
+        stack.extend(
+            (linked, depth + 1)
+            for linked in (current.__context__, current.__cause__)
+            if linked is not None and id(linked) not in seen
+        )
     return False
 
 
@@ -187,6 +229,64 @@ def _serialize_items(items: list[Any]) -> str:
     return "\n".join(s for s in (_serialize_item(item) for item in items) if s)
 
 
+def _extract_untruncated_content(content: Any) -> tuple[str, int]:
+    """Extract full text and image block count for accurate token estimation."""
+    if isinstance(content, str):
+        return content, 0
+    if isinstance(content, dict):
+        content = [content]
+    if isinstance(content, list):
+        parts: list[str] = []
+        images = 0
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in _IMAGE_BLOCK_TYPES:
+                images += 1
+                continue
+            for key in ("text", "refusal", "thinking"):
+                val = block.get(key)
+                if isinstance(val, str):
+                    parts.append(val)
+                    break
+        return "\n".join(parts), images
+    return "", 0
+
+
+def _estimate_item_tokens(model: str, item: Any) -> int:
+    """Estimate real prompt tokens for ``item`` without truncating payloads."""
+    if not isinstance(item, dict):
+        return _ITEM_FRAMING_TOKENS + count_tokens(model, str(item))
+
+    item_type = item.get("type")
+    role = item.get("role")
+    if item_type == "function_call":
+        name = str(item.get("name", ""))
+        args = str(item.get("arguments", ""))
+        text = f"{name} {args}".strip()
+        return _ITEM_FRAMING_TOKENS + count_tokens(model, text)
+    if item_type == "function_call_output":
+        text, images = _extract_untruncated_content(item.get("output"))
+        return _ITEM_FRAMING_TOKENS + count_tokens(model, text) + images * _IMAGE_BLOCK_TOKENS
+    if item_type == "reasoning":
+        summary_text, summary_images = _extract_untruncated_content(item.get("summary"))
+        content_text, content_images = _extract_untruncated_content(item.get("content"))
+        combined = "\n".join(part for part in (summary_text, content_text) if part)
+        images = summary_images + content_images
+        return _ITEM_FRAMING_TOKENS + count_tokens(model, combined) + images * _IMAGE_BLOCK_TOKENS
+    if role or item_type == "message":
+        text, images = _extract_untruncated_content(item.get("content"))
+        return _ITEM_FRAMING_TOKENS + count_tokens(model, text) + images * _IMAGE_BLOCK_TOKENS
+    return _ITEM_FRAMING_TOKENS + count_tokens(model, str(item))
+
+
+def _estimate_items_tokens(model: str, items: list[Any]) -> int:
+    return sum(_estimate_item_tokens(model, item) for item in items)
+
+
 def _is_tool_call(item: Any) -> bool:
     return isinstance(item, dict) and item.get("type") == "function_call"
 
@@ -207,11 +307,12 @@ def _open_calls_at(items: list[Any]) -> list[int]:
 
 def _select_split(model: str, items: list[Any], keep_tokens: int) -> int:
     """Index where the kept-verbatim recent tail begins: walk newest→oldest to
-    ``keep_tokens``, then snap to a point with no tool call left open."""
+    ``keep_tokens`` using untruncated item sizes, then snap to a point with no
+    tool call left open."""
     total = 0
     split = len(items)
     for i in range(len(items) - 1, -1, -1):
-        total += count_tokens(model, _serialize_item(items[i]))
+        total += _estimate_item_tokens(model, items[i])
         if total > keep_tokens:
             break
         split = i
@@ -219,6 +320,15 @@ def _select_split(model: str, items: list[Any], keep_tokens: int) -> int:
     while split > 0 and open_calls[split] != 0:
         split -= 1
     return split
+
+
+def _fallback_forced_split(items: list[Any]) -> int:
+    """Latest balanced split > 0 for forced recovery when ``_select_split`` returns 0."""
+    open_calls = _open_calls_at(items)
+    for i in range(len(items) - 1, 0, -1):
+        if open_calls[i] == 0:
+            return i
+    return len(items) if open_calls[len(items)] == 0 else 0
 
 
 def _previous_summary(head: list[Any]) -> str | None:
@@ -252,12 +362,18 @@ def _summary_output_tokens(model: str) -> int:
 
 
 def _summary_input_budget(model: str, previous: str | None) -> int:
-    """Token room left for the head after instructions and the summary output."""
+    """Token room left for the head after instructions and the summary output.
+
+    Leaves tokenizer-variance headroom (tiktoken vs Qwen/Llama/etc.) so the
+    summary request itself does not overflow the model window.
+    """
     overhead = count_tokens(model, _SUMMARY_INSTRUCTIONS)
     if previous:
         overhead += count_tokens(model, previous)
-    # 256 leaves slack for the prompt wrapper text not counted in ``overhead``.
-    room = context_window(model) - _summary_output_tokens(model) - overhead - 256
+    effective_window = int(context_window(model) * _SUMMARY_WINDOW_HEADROOM)
+    room = (
+        effective_window - _summary_output_tokens(model) - overhead - _SUMMARY_PROMPT_SLACK_TOKENS
+    )
     return max(0, room)
 
 
@@ -303,13 +419,20 @@ async def _summarize(
     model: str, prompt: str, max_tokens: int, provider: ModelProvider | None = None
 ) -> str | None:
     llm = load_settings().llm
+    extra_body: dict[str, Any] | None = None
+    if llm.extra_body:
+        extra_body = {
+            k: v
+            for k, v in llm.extra_body.items()
+            if k not in ("max_tokens", "max_completion_tokens")
+        } or None
     model_settings = make_model_settings(
         None,
         model_name=model,
         request_timeout=llm.timeout,
         prompt_cache=False,
         extra_headers=llm.extra_headers,
-        extra_body=llm.extra_body,
+        extra_body=extra_body,
         has_tools=False,
     ).resolve(ModelSettings(max_tokens=max_tokens))
     try:
@@ -359,17 +482,21 @@ async def maybe_compact(
 
     async with session_write_lock(session):
         items = list(await session.get_items())
-    if len(items) < _MIN_ITEMS_TO_COMPACT:
+    min_items = 2 if force else _MIN_ITEMS_TO_COMPACT
+    if len(items) < min_items:
         return False
 
     window = context_window(model)
     reserve = max(context.compact_buffer_tokens, output_limit(model))
     budget = max(context.keep_tokens, window - reserve)
-    used = count_tokens(model, "\n".join((instructions, tools_text, _serialize_items(items))))
+    base_text = "\n".join(part for part in (instructions, tools_text) if part)
+    used = count_tokens(model, base_text) + _estimate_items_tokens(model, items)
     if not force and used <= budget:
         return False
 
     split = _select_split(model, items, context.keep_tokens)
+    if split == 0 and force and len(items) >= 2:
+        split = _fallback_forced_split(items)
     head, recent = items[:split], items[split:]
     previous = _previous_summary(head)
     input_budget = _summary_input_budget(model, previous)

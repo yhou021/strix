@@ -391,7 +391,9 @@ async def wait_for_agents(  # noqa: PLR0911
             default=str,
         )
 
-    pending, items = await coordinator.consume_pending(me, include_items=True)
+    # Returning the drained messages in the tool result already persists them
+    # via the SDK's turn save; avoid writing a duplicate user message to session.
+    pending, items = await coordinator.consume_pending(me, include_items=True, persist=False)
     if pending > 0:
         await coordinator.mark_running(me)
         return json.dumps(
@@ -475,7 +477,7 @@ async def wait_for_agents(  # noqa: PLR0911
             default=str,
         )
 
-    pending, items = await coordinator.consume_pending(me, include_items=True)
+    pending, items = await coordinator.consume_pending(me, include_items=True, persist=False)
     await coordinator.mark_running(me)
 
     return json.dumps(

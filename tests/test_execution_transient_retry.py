@@ -89,6 +89,16 @@ def test_client_errors_are_transient() -> None:
     assert execution._is_transient_model_error(ValueError("nope")) is False
 
 
+def test_context_overflow_bad_request_is_not_transient() -> None:
+    overflow = BadRequestError(
+        "This model's maximum context length is 220000 tokens. However, your prompt "
+        "contains at least 220001 input tokens.",
+        response=httpx.Response(400, request=_request()),
+        body=None,
+    )
+    assert execution._is_transient_model_error(overflow) is False
+
+
 class _FakeStream:
     def __init__(self, exc: BaseException | None = None) -> None:
         self._exc = exc

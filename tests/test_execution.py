@@ -8,14 +8,25 @@ import json
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
-from agents import RunConfig
+from agents import Agent, RunConfig
 from agents.exceptions import MaxTurnsExceeded
 from agents.items import MessageOutputItem
 from agents.memory import SQLiteSession
+from agents.models.interface import Model, ModelProvider
 from agents.run_config import CallModelData, ModelInputData
+from agents.tool import FunctionTool
 from agents.tool_context import ToolContext
-from openai.types.responses import ResponseOutputMessage, ResponseOutputRefusal, ResponseOutputText
+from openai import BadRequestError as OpenAIBadRequestError
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseOutputMessage,
+    ResponseOutputRefusal,
+    ResponseOutputText,
+)
 
 from strix.core import execution
 from strix.core.agents import AgentCoordinator, WaitKind
@@ -24,6 +35,7 @@ from strix.core.execution import (
     notify_parent_on_terminal,
 )
 from strix.core.sessions import seed_initial_input
+from strix.llm import compaction as compaction_mod
 from strix.tools.agents_graph.tools import agent_finish, stop_agent
 from strix.tools.finish.tool import finish_scan
 
@@ -1599,3 +1611,376 @@ async def test_text_only_filter_scrubs_images_then_chains_existing_filter() -> N
         {"type": "input_text", "text": execution._TEXT_ONLY_IMAGE_TEXT}
     ]
     assert data.model_data.input[0]["output"] == [image]
+
+
+class _StaticProvider(ModelProvider):
+    def __init__(self, model: Model) -> None:
+        self._model = model
+
+    def get_model(self, model_name: str | None) -> Model:  # noqa: ARG002
+        return self._model
+
+
+def _vllm_overflow_error() -> OpenAIBadRequestError:
+    req = httpx.Request("POST", "http://localhost:8000/v1/chat/completions")
+    return OpenAIBadRequestError(
+        message=(
+            "This model's maximum context length is 220000 tokens. However, your prompt "
+            "contains at least 220001 input tokens. Please reduce the length of the input."
+        ),
+        response=httpx.Response(400, request=req),
+        body=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_headless_run_cycle_compacts_midstream_more_than_twice(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-turn headless _run_cycle proactively compacts mid-stream (>2 times) and restarts."""
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "strix", parent_id=None)
+    session = SQLiteSession("root", tmp_path / "agents.db")
+    await coordinator.attach_runtime("root", session=session, resumable=False)
+
+    # 3 tool calls followed by a final assistant message -> 4 model turns total.
+    # Each tool output triggers a mid-stream compaction on the next turn (3 compactions total).
+    outputs: list[ResponseFunctionToolCall | ResponseOutputMessage] = [
+        ResponseFunctionToolCall(
+            type="function_call", name="probe", call_id=f"c{i}", arguments="{}"
+        )
+        for i in range(3)
+    ] + [
+        ResponseOutputMessage(
+            id="done",
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[ResponseOutputText(type="output_text", text="all done", annotations=[])],
+        )
+    ]
+
+    model_inputs: list[Any] = []
+
+    async def stream_response(*args: Any, **_kwargs: Any) -> Any:
+        model_inputs.append(args[1])
+        response = Response(
+            id=f"resp-{len(model_inputs)}",
+            created_at=0,
+            model="openai/vllm-model",
+            object="response",
+            output=[outputs.pop(0)],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+        )
+        yield ResponseCompletedEvent(
+            type="response.completed", response=response, sequence_number=1
+        )
+
+    async def _probe_tool(_ctx: Any, _args: str) -> str:
+        return "probe output payload"
+
+    tool = FunctionTool(
+        name="probe",
+        description="probe",
+        params_json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        on_invoke_tool=_probe_tool,
+    )
+
+    model = MagicMock(spec=Model)
+    model.stream_response = stream_response
+    model.get_retry_advice.return_value = None
+    provider = _StaticProvider(model)
+    agent = Agent(name="Root", model=model, tools=[tool])
+
+    compact_calls: list[dict[str, Any]] = []
+    compactions_done = 0
+
+    async def _fake_maybe_compact(sess: Any, **kwargs: Any) -> bool:
+        nonlocal compactions_done
+        compact_calls.append(kwargs)
+        items = list(await sess.get_items())
+        # Compact whenever a new tool output was added since the last checkpoint.
+        if any(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items):
+            compactions_done += 1
+            await execution.replace_session_items(
+                sess,
+                [
+                    {
+                        "role": "user",
+                        "content": (
+                            "<conversation-checkpoint>\n"
+                            f"summary #{compactions_done}\n"
+                            "</conversation-checkpoint>"
+                        ),
+                    }
+                ],
+            )
+            return True
+        return False
+
+    salvage_calls: list[str] = []
+
+    async def _track_salvage(*_args: Any, **_kwargs: Any) -> None:
+        salvage_calls.append("called")
+
+    monkeypatch.setattr(execution, "maybe_compact", _fake_maybe_compact)
+    monkeypatch.setattr(execution, "_salvage_stream_to_session", _track_salvage)
+
+    try:
+        await seed_initial_input(session, "Start headless scan")
+        result = await execution._run_cycle(
+            agent,
+            coordinator,
+            "root",
+            input_data=[],
+            run_config=RunConfig(
+                model="openai/vllm-model", model_provider=provider, tracing_disabled=True
+            ),
+            context={"coordinator": coordinator, "agent_id": "root"},
+            max_turns=20,
+            session=session,
+            interactive=False,
+            event_sink=None,
+            hooks=None,
+        )
+        assert result is not None
+        assert compactions_done == 3
+        # 1 initial check before stream 1 + 3 mid-stream compactions (no duplicate check).
+        assert len(compact_calls) == 4
+        assert all(call["force"] is False for call in compact_calls)
+        assert salvage_calls == []
+        # Restarted turns received the compacted checkpoint from session.
+        assert "summary #1" in str(model_inputs[1])
+        assert "summary #2" in str(model_inputs[2])
+        assert "summary #3" in str(model_inputs[3])
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_reactive_overflow_recovers_openai_400_and_stops_after_two_zero_progress(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reactive overflow catches openai.BadRequestError and caps zero-progress retries."""
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "strix", parent_id=None)
+    session = SQLiteSession("root", tmp_path / "agents.db")
+    await coordinator.attach_runtime("root", session=session, resumable=False)
+
+    stream_calls = 0
+    compact_calls = 0
+    sleeps: list[float] = []
+
+    class _OverflowStream:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+            self.run_loop_exception: BaseException | None = None
+            self.raw_responses: list[Any] = []
+
+        async def stream_events(self) -> Any:
+            raise self._exc
+            yield  # pragma: no cover
+
+        def to_input_list(self) -> list[Any]:
+            return []
+
+    def _fake_run_streamed(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal stream_calls
+        stream_calls += 1
+        return _OverflowStream(_vllm_overflow_error())
+
+    async def _fake_compact(*_args: Any, force: bool, **_kwargs: Any) -> bool:
+        nonlocal compact_calls
+        if not force:
+            return False
+        compact_calls += 1
+        return True
+
+    async def _record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(execution.Runner, "run_streamed", _fake_run_streamed)
+    monkeypatch.setattr(execution, "_compact_session", _fake_compact)
+    monkeypatch.setattr(execution.asyncio, "sleep", _record_sleep)
+
+    try:
+        with pytest.raises(OpenAIBadRequestError):
+            await execution._run_cycle(
+                MagicMock(),
+                coordinator,
+                "root",
+                input_data=[],
+                run_config=RunConfig(model="openai/vllm-model", tracing_disabled=True),
+                context={"coordinator": coordinator, "agent_id": "root"},
+                max_turns=10,
+                session=session,
+                interactive=False,
+                event_sink=None,
+                hooks=None,
+            )
+
+        # Initial attempt + 2 consecutive zero-progress forced compactions = 3 attempts.
+        assert compact_calls == execution._MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS
+        assert stream_calls == 1 + execution._MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS
+        # Must NOT fall through to exponential-backoff transient retries.
+        assert sleeps == []
+        assert coordinator.statuses["root"] == "failed"
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_reactive_overflow_resets_cap_after_turn_progress(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When turns succeed between overflows, consecutive cap resets so >2 recoveries succeed."""
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "strix", parent_id=None)
+    session = SQLiteSession("root", tmp_path / "agents.db")
+    await coordinator.attach_runtime("root", session=session, resumable=False)
+
+    stream_calls = 0
+    compact_calls = 0
+
+    class _ProgressThenOverflowStream:
+        def __init__(self, *, should_fail: bool) -> None:
+            self._should_fail = should_fail
+            self.run_loop_exception: BaseException | None = None
+            self.raw_responses: list[Any] = [MagicMock()]
+
+        async def stream_events(self) -> Any:
+            if self._should_fail:
+                raise _vllm_overflow_error()
+            for _ in ():
+                yield None
+
+        def to_input_list(self) -> list[Any]:
+            return []
+
+    def _fake_run_streamed(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal stream_calls
+        stream_calls += 1
+        # Fail with overflow on streams 1, 2, 3 (each having made 1 turn of progress),
+        # then succeed cleanly on stream 4.
+        return _ProgressThenOverflowStream(should_fail=stream_calls <= 3)
+
+    async def _fake_compact(*_args: Any, force: bool, **_kwargs: Any) -> bool:
+        nonlocal compact_calls
+        if not force:
+            return False
+        compact_calls += 1
+        return True
+
+    monkeypatch.setattr(execution.Runner, "run_streamed", _fake_run_streamed)
+    monkeypatch.setattr(execution, "_compact_session", _fake_compact)
+
+    try:
+        result = await execution._run_cycle(
+            MagicMock(),
+            coordinator,
+            "root",
+            input_data=[],
+            run_config=RunConfig(model="openai/vllm-model", tracing_disabled=True),
+            context={"coordinator": coordinator, "agent_id": "root"},
+            max_turns=20,
+            session=session,
+            interactive=False,
+            event_sink=None,
+            hooks=None,
+        )
+        assert result is not None
+        assert compact_calls == 3
+        assert stream_calls == 4
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_proactive_compaction_summary_failure_does_not_crash_agent(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When _summarize returns None mid-stream, the agent proceeds rather than crashing."""
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "strix", parent_id=None)
+    session = SQLiteSession("root", tmp_path / "agents.db")
+    await coordinator.attach_runtime("root", session=session, resumable=False)
+
+    outputs: list[ResponseFunctionToolCall | ResponseOutputMessage] = [
+        ResponseFunctionToolCall(type="function_call", name="probe", call_id="c1", arguments="{}"),
+        ResponseOutputMessage(
+            id="done",
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[ResponseOutputText(type="output_text", text="finished", annotations=[])],
+        ),
+    ]
+
+    async def stream_response(*_args: Any, **_kwargs: Any) -> Any:
+        response = Response(
+            id=f"resp-{len(outputs)}",
+            created_at=0,
+            model="openai/vllm-model",
+            object="response",
+            output=[outputs.pop(0)],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+        )
+        yield ResponseCompletedEvent(
+            type="response.completed", response=response, sequence_number=1
+        )
+
+    async def _probe_tool(_ctx: Any, _args: str) -> str:
+        return "x" * 20_000
+
+    tool = FunctionTool(
+        name="probe",
+        description="probe",
+        params_json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        on_invoke_tool=_probe_tool,
+    )
+    model = MagicMock(spec=Model)
+    model.stream_response = stream_response
+    model.get_retry_advice.return_value = None
+    provider = _StaticProvider(model)
+    agent = Agent(name="Root", model=model, tools=[tool])
+
+    # Exercise real maybe_compact with _summarize failing (returning None).
+    summarize_calls = 0
+
+    async def _failing_summarize(*_args: Any, **_kwargs: Any) -> str | None:
+        nonlocal summarize_calls
+        summarize_calls += 1
+        return None
+
+    monkeypatch.setattr(compaction_mod, "_summarize", _failing_summarize)
+    monkeypatch.setattr(compaction_mod, "context_window", lambda _m: 8_000)
+    monkeypatch.setattr(compaction_mod, "output_limit", lambda _m: 0)
+    monkeypatch.setattr(compaction_mod, "count_tokens", lambda _m, t: len(t))
+    monkeypatch.setattr(compaction_mod, "_MIN_ITEMS_TO_COMPACT", 2)
+
+    try:
+        await seed_initial_input(session, "Run probe")
+        result = await execution._run_cycle(
+            agent,
+            coordinator,
+            "root",
+            input_data=[],
+            run_config=RunConfig(
+                model="openai/vllm-model", model_provider=provider, tracing_disabled=True
+            ),
+            context={"coordinator": coordinator, "agent_id": "root"},
+            max_turns=10,
+            session=session,
+            interactive=False,
+            event_sink=None,
+            hooks=None,
+        )
+        assert result is not None
+        assert summarize_calls >= 1
+        assert not outputs
+    finally:
+        session.close()

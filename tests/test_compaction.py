@@ -5,8 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 from litellm.exceptions import BadRequestError, ContextWindowExceededError, RateLimitError
+from openai import APIStatusError
+from openai import BadRequestError as OpenAIBadRequestError
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from strix.config import ContextSettings
@@ -111,6 +114,59 @@ def test_is_context_overflow_ignores_rate_limit_shaped_bad_request() -> None:
     assert not compaction.is_context_overflow(unrelated)
 
 
+def test_is_context_overflow_matches_openai_vllm_400_and_wrapped_cause() -> None:
+    req = httpx.Request("POST", "http://localhost:8000/v1/chat/completions")
+    vllm = OpenAIBadRequestError(
+        message=(
+            "Error code: 400 - {'error': {'message': \"This model's maximum context "
+            "length is 220000 tokens. However, your prompt contains at least 220001 "
+            'input tokens. Please reduce the length of the input."}}'
+        ),
+        response=httpx.Response(400, request=req),
+        body=None,
+    )
+    assert compaction.is_context_overflow(vllm)
+
+    # Wrapped via __cause__ (and __context__) is detected too.
+    wrapped = RuntimeError("stream failed")
+    wrapped.__cause__ = vllm
+    assert compaction.is_context_overflow(wrapped)
+
+    # HTTP 413 / 422 status errors with overflow phrasing are also matched.
+    too_large = APIStatusError(
+        "Request entity too large: exceeds the context limit",
+        response=httpx.Response(413, request=req),
+        body=None,
+    )
+    assert compaction.is_context_overflow(too_large)
+    unprocessable = APIStatusError(
+        "input exceeds max_model_len",
+        response=httpx.Response(422, request=req),
+        body=None,
+    )
+    assert compaction.is_context_overflow(unprocessable)
+
+    # Rate-limit/429 phrasing and unrelated 400s remain excluded.
+    throttled_openai = OpenAIBadRequestError(
+        message="Rate limit exceeded; too many requests",
+        response=httpx.Response(400, request=req),
+        body=None,
+    )
+    assert not compaction.is_context_overflow(throttled_openai)
+    http_429 = APIStatusError(
+        "maximum context length rate limit",
+        response=httpx.Response(429, request=req),
+        body=None,
+    )
+    assert not compaction.is_context_overflow(http_429)
+    unrelated_openai = OpenAIBadRequestError(
+        message="Invalid parameter: temperature must be <= 2",
+        response=httpx.Response(400, request=req),
+        body=None,
+    )
+    assert not compaction.is_context_overflow(unrelated_openai)
+
+
 def test_select_split_never_orphans_tool_output(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(compaction, "count_tokens", lambda _m, t: len(t))
     items = _turns(10)
@@ -132,7 +188,9 @@ def test_select_split_handles_parallel_calls(monkeypatch: pytest.MonkeyPatch) ->
         _assistant("done"),
     ]
     # keep_tokens picks a boundary that would land between the calls/outputs.
-    split = compaction._select_split("m", items, keep_tokens=2)
+    per_item = 1 + compaction._ITEM_FRAMING_TOKENS
+    split = compaction._select_split("m", items, keep_tokens=2 * per_item)
+    assert split == 1
     assert not _has_orphan_tool_output(items[split:])
 
 
@@ -294,7 +352,9 @@ async def test_summary_request_fits_when_room_is_below_old_floor(
 ) -> None:
     # Head-input budget must shrink to the real room so the request fits.
     instructions = len(compaction._SUMMARY_INSTRUCTIONS)
-    window = instructions + 64 + 256 + 300  # summary_max(64)+slack(256)+room(300)
+    # Effective window after 0.85 headroom leaves ~300 tokens for the head.
+    effective_target = instructions + 64 + compaction._SUMMARY_PROMPT_SLACK_TOKENS + 300
+    window = int(effective_target / compaction._SUMMARY_WINDOW_HEADROOM) + 1
     _patch_budget(monkeypatch, keep_tokens=30, window=window)
     captured: dict[str, Any] = {}
     _patch_summary(monkeypatch, "S", captured)
@@ -302,6 +362,126 @@ async def test_summary_request_fits_when_room_is_below_old_floor(
 
     assert await compaction.maybe_compact(session, model="m") is True
     assert len(captured["input"]) <= window
+
+
+@pytest.mark.asyncio
+async def test_maybe_compact_counts_untruncated_tool_outputs_reasoning_and_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Tool outputs > 2,000 chars and reasoning items are truncated/dropped by
+    # _serialize_items(), so the untruncated estimator must still trigger compaction.
+    _patch_budget(monkeypatch, keep_tokens=500, window=15_000)
+    _patch_summary(monkeypatch, "SUMMARY")
+    items: list[dict[str, Any]] = [
+        _user("start"),
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "r" * 4_000}],
+            "content": [{"type": "reasoning_text", "text": "t" * 4_000}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "exec_command",
+            "arguments": "a" * 3_000,
+        },
+        _output("c1", "o" * 8_000),
+        {
+            "type": "function_call",
+            "call_id": "c2",
+            "name": "browser",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "c2",
+            "output": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+        _assistant("done"),
+    ]
+    # Verify _serialize_items alone would have severely undercounted (< 15_000).
+    assert len(compaction._serialize_items(items)) < 15_000
+    assert compaction._estimate_items_tokens("m", items) > 15_000
+
+    session = FakeSession(items)
+    assert await compaction.maybe_compact(session, model="m") is True
+
+
+def test_select_split_uses_untruncated_sizes_and_preserves_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(compaction, "count_tokens", lambda _m, t: len(t))
+    items = [
+        _user("u0"),
+        _call("c0"),
+        _output("c0", "x" * 10_000),
+        _assistant("a0"),
+        _call("c1"),
+        _output("c1", "y" * 10_000),
+        _assistant("a1"),
+    ]
+    # Keep budget is 3,000: _serialize_items would truncate c1's output to 2,000
+    # and keep c1+output+a1, whereas untruncated estimation (10,000) excludes c1's
+    # huge output and keeps only a1.
+    split = compaction._select_split("m", items, keep_tokens=3_000)
+    assert items[split:] == [_assistant("a1")]
+    assert not _has_orphan_tool_output(items[split:])
+
+
+@pytest.mark.asyncio
+async def test_maybe_compact_force_falls_back_when_select_split_is_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Even when all items fit inside keep_tokens (so _select_split returns 0) and
+    # len(items) < _MIN_ITEMS_TO_COMPACT, force=True still compacts cleanly.
+    _patch_budget(monkeypatch, keep_tokens=100_000, window=4_000)
+    _patch_summary(monkeypatch, "FORCED SUMMARY")
+    items = [_call("c1"), _output("c1", "huge"), _assistant("ok")]
+    assert compaction._select_split("m", items, keep_tokens=100_000) == 0
+
+    session = FakeSession(items)
+    assert await compaction.maybe_compact(session, model="m", force=True) is True
+    compacted = await session.get_items()
+    assert compacted[0]["content"].startswith(compaction._CHECKPOINT_TAG)
+    assert "FORCED SUMMARY" in compacted[0]["content"]
+    assert not _has_orphan_tool_output(compacted)
+
+
+@pytest.mark.asyncio
+async def test_summarize_strips_max_tokens_from_extra_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=4_000)
+    orig_extra_body = {
+        "max_tokens": 32_768,
+        "max_completion_tokens": 32_768,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    monkeypatch.setattr(
+        compaction,
+        "load_settings",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(
+                api_key=None,
+                api_base=None,
+                timeout=1,
+                extra_headers=None,
+                extra_body=orig_extra_body,
+            )
+        ),
+    )
+    captured: dict[str, Any] = {}
+    _patch_summary(monkeypatch, "S", captured)
+
+    assert await compaction._summarize("openai/qwen3-coder", "p", 4_096) == "S"
+    settings = captured["model_settings"]
+    assert settings.max_tokens == 4_096
+    assert settings.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+    # Original settings dict is never mutated.
+    assert orig_extra_body["max_tokens"] == 32_768
+    assert orig_extra_body["max_completion_tokens"] == 32_768
 
 
 @pytest.mark.asyncio

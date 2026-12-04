@@ -13,6 +13,7 @@ import json
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from agents.memory import SQLiteSession
 from agents.tool_context import ToolContext
 
 from strix.core.agents import AgentCoordinator
@@ -162,15 +163,24 @@ async def test_wait_returns_at_once_when_no_child_can_answer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wait_delivers_a_pending_report_before_checking_liveness() -> None:
+async def test_wait_delivers_a_pending_report_before_checking_liveness(tmp_path: Path) -> None:
     coordinator = await _graph(interactive=False)
-    await coordinator.send("root", {"from": "child", "type": "completion", "content": "done"})
-    await coordinator.set_status("child", "completed")
+    session = SQLiteSession("root", tmp_path / "agents.db")
+    await coordinator.attach_runtime("root", session=session, resumable=False)
+    try:
+        await coordinator.send("root", {"from": "child", "type": "completion", "content": "done"})
+        await coordinator.set_status("child", "completed")
 
-    result = await _call(wait_for_agents, coordinator, "root", {"timeout_seconds": 5})
+        result = await _call(wait_for_agents, coordinator, "root", {"timeout_seconds": 5})
 
-    assert result["wait_outcome"] == "message_arrived"
-    assert result["pending_messages"] == 1
+        assert result["wait_outcome"] == "message_arrived"
+        assert result["pending_messages"] == 1
+        assert "done" in str(result["messages"])
+        # wait_for_agents returns the message payload in its tool result and does
+        # not double-persist it directly into session as an extra user message.
+        assert await session.get_items() == []
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio

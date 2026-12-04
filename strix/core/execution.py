@@ -76,7 +76,11 @@ _IMAGE_REJECTION = re.compile(
     r"|'[^']*image[^']*' functionality not supported",  # Vercel AI Gateway (AI SDK), unverified
     re.IGNORECASE,
 )
-_MAX_COMPACTIONS_PER_CYCLE = 2
+_MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS = 2
+
+
+class _CompactionRestartError(Exception):
+    """Internal signal to restart ``Runner.run_streamed`` after mid-stream compaction."""
 
 
 @cache
@@ -167,6 +171,49 @@ def _with_image_scrub(run_config: RunConfig, context: dict[str, Any]) -> RunConf
     return replace(run_config, call_model_input_filter=_scrub)
 
 
+def _with_midstream_compaction(
+    run_config: RunConfig,
+    *,
+    agent: Any,
+    session: Session,
+    base_run_config: RunConfig,
+    agent_id: str,
+    on_llm_call: Callable[[int], None] | None = None,
+) -> RunConfig:
+    """Chain a pre-LLM-call proactive compaction check onto ``run_config``.
+
+    Skipped on call 0 of a stream because ``_run_cycle`` just checked before
+    launching ``Runner.run_streamed`` and turn 1's initial input may not yet be
+    persisted. On call >= 1, ``openai-agents`` has already persisted completed
+    turns to ``session``; if compaction succeeds, raise
+    ``_CompactionRestartError`` so ``_run_cycle`` restarts the stream against
+    the newly compacted session.
+    """
+    inner = run_config.call_model_input_filter
+    call_count = 0
+
+    async def _check_compaction(data: CallModelData[Any]) -> ModelInputData:
+        nonlocal call_count
+        call_index = call_count
+        call_count += 1
+        if on_llm_call is not None:
+            on_llm_call(call_index)
+        if call_index >= 1:
+            try:
+                compacted = await _compact_session(agent, session, base_run_config, force=False)
+            except Exception:
+                logger.exception("mid-stream proactive compaction failed for %s", agent_id)
+                compacted = False
+            if compacted:
+                raise _CompactionRestartError
+        if inner is None:
+            return data.model_data
+        result = inner(data)
+        return await result if inspect.isawaitable(result) else result
+
+    return replace(run_config, call_model_input_filter=_check_compaction)
+
+
 _MAX_TRANSIENT_MODEL_RETRIES = 5
 _TRANSIENT_MODEL_RETRY_BASE_DELAY_S = 2.0
 _TRANSIENT_MODEL_RETRY_MAX_DELAY_S = 90.0
@@ -185,6 +232,8 @@ def _is_image_rejection(exc: BaseException) -> bool:
 
 def _is_transient_model_error(exc: BaseException) -> bool:
     if codex.is_content_guardrail_error(exc):
+        return False
+    if is_context_overflow(exc):
         return False
     if isinstance(
         exc, APITimeoutError | APIConnectionError | TimeoutError | ConnectionError | OSError
@@ -813,12 +862,20 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
     hooks: RunHooks[dict[str, Any]] | None,
 ) -> RunResultBase | None:
     image_strips = 0
-    compactions = 0
+    consecutive_overflow_compactions = 0
     model_retries = 0
+    remaining_turns = max_turns
+    skip_initial_compact = False
     request_log.set_retry_attempt(0)
     while True:
         stream: Any = None
         pre_run_items: list[Any] = []
+        llm_calls_in_stream = 0
+
+        def _record_llm_call(call_index: int) -> None:
+            nonlocal llm_calls_in_stream
+            llm_calls_in_stream = call_index + 1
+
         try:
             await coordinator.mark_running(agent_id)
             if session is not None:
@@ -828,18 +885,35 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                         await enforce_image_budget(session, max_images)
                     except Exception:
                         logger.exception("image-budget enforcement failed for %s", agent_id)
-                try:
-                    await _compact_session(agent, session, run_config, force=False)
-                except Exception:
-                    logger.exception("proactive compaction failed for %s", agent_id)
+                if skip_initial_compact:
+                    skip_initial_compact = False
+                else:
+                    try:
+                        await _compact_session(agent, session, run_config, force=False)
+                    except Exception:
+                        logger.exception("proactive compaction failed for %s", agent_id)
                 with contextlib.suppress(Exception):
                     pre_run_items = list(await session.get_items())
+            stream_run_config = _with_image_scrub(run_config, context)
+            if (
+                session is not None
+                and isinstance(run_config, RunConfig)
+                and _run_config_model(run_config) is not None
+            ):
+                stream_run_config = _with_midstream_compaction(
+                    stream_run_config,
+                    agent=agent,
+                    session=session,
+                    base_run_config=run_config,
+                    agent_id=agent_id,
+                    on_llm_call=_record_llm_call,
+                )
             stream = Runner.run_streamed(
                 agent,
                 input=input_data,
-                run_config=_with_image_scrub(run_config, context),
+                run_config=stream_run_config,
                 context=context,
-                max_turns=max_turns,
+                max_turns=remaining_turns,
                 session=session,
                 hooks=hooks,
             )
@@ -856,7 +930,12 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                         raise stream.run_loop_exception
                     if refusal := _structured_provider_refusal(stream):
                         raise ProviderRefusalError(refusal)
-                except (BudgetExceededError, BudgetPausedError, SubagentBudgetReservedError):
+                except (
+                    BudgetExceededError,
+                    BudgetPausedError,
+                    SubagentBudgetReservedError,
+                    _CompactionRestartError,
+                ):
                     raise
                 except RuntimeError as stream_exc:
                     if "after shutdown" not in str(stream_exc):
@@ -875,6 +954,24 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                     )
             finally:
                 await coordinator.detach_stream(agent_id, stream)
+        except _CompactionRestartError:
+            completed_turns = max(
+                0,
+                len(getattr(stream, "raw_responses", ()) or ()),
+                llm_calls_in_stream - 1,
+            )
+            remaining_turns = max(1, remaining_turns - completed_turns)
+            consecutive_overflow_compactions = 0
+            model_retries = 0
+            request_log.set_retry_attempt(0)
+            input_data = []
+            skip_initial_compact = True
+            logger.info(
+                "Proactively compacted %s session mid-stream after %d turn(s); restarting stream",
+                agent_id,
+                completed_turns,
+            )
+            continue
         except BudgetPausedError as exc:
             logger.info("agent %s paused at the scan budget limit: %s", agent_id, exc)
             if coordinator.budget_policy == "pause" or exc.operator_pause:
@@ -895,6 +992,16 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
             await coordinator.trigger_budget_stop()
             raise
         except Exception as exc:
+            completed_turns = max(
+                0,
+                len(getattr(stream, "raw_responses", ()) or ()),
+                llm_calls_in_stream - 1,
+            )
+            if completed_turns > 0:
+                remaining_turns = max(1, remaining_turns - completed_turns)
+                consecutive_overflow_compactions = 0
+                model_retries = 0
+                request_log.set_retry_attempt(0)
             if image_strips < 3 and session is not None and _is_image_rejection(exc):
                 try:
                     stripped = await strip_all_images_from_session(session)
@@ -911,7 +1018,7 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                     input_data = []
                     continue
             if (
-                compactions < _MAX_COMPACTIONS_PER_CYCLE
+                consecutive_overflow_compactions < _MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS
                 and session is not None
                 and is_context_overflow(exc)
             ):
@@ -921,13 +1028,15 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                     logger.exception("overflow compaction recovery failed for %s", agent_id)
                     compacted = False
                 if compacted:
-                    compactions += 1
+                    consecutive_overflow_compactions += 1
                     logger.info(
-                        "Compacted %s session after context overflow; retrying (%d)",
+                        "Compacted %s session after context overflow; retrying (%d/%d)",
                         agent_id,
-                        compactions,
+                        consecutive_overflow_compactions,
+                        _MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS,
                     )
                     input_data = []
+                    skip_initial_compact = True
                     continue
             if (failure := provider_quota_pause(exc)) is not None:
                 # The provider account is out of quota or credits: the scan

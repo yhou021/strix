@@ -63,9 +63,17 @@ def _model_info(model: str) -> dict[str, int]:
 
 
 def context_window(model: str) -> int:
-    """Input token capacity for ``model`` (configured fallback when unmapped)."""
-    resolved = _model_info(model)["max_input_tokens"]
-    return resolved or load_settings().context.fallback_context_tokens
+    """Input token capacity for ``model`` (configured fallback when unmapped).
+
+    When ``STRIX_CONTEXT_MAX_TOKENS`` is set, it acts as a hard ceiling so
+    self-hosted deployments (e.g. vLLM with a smaller ``--max-model-len`` than
+    LiteLLM's model table entry) can cap the effective window.
+    """
+    context = load_settings().context
+    resolved = _model_info(model)["max_input_tokens"] or context.fallback_context_tokens
+    if context.max_context_tokens is not None:
+        return min(resolved, context.max_context_tokens)
+    return resolved
 
 
 def output_limit(model: str) -> int:

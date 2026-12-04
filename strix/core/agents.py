@@ -593,8 +593,9 @@ class AgentCoordinator:
         agent_id: str,
         *,
         include_items: bool = False,
+        persist: bool = True,
     ) -> tuple[int, list[Any]]:
-        """Drain the agent's mailbox into its own SDK session."""
+        """Drain the agent's mailbox, optionally persisting items into its SDK session."""
         async with self._lock:
             runtime = self.runtimes.setdefault(agent_id, AgentRuntime())
             queued = list(runtime.mailbox)
@@ -605,7 +606,7 @@ class AgentCoordinator:
         if count <= 0:
             return 0, []
         items = [self._message_to_session_item(m) for m in queued]
-        if items:
+        if items and persist:
             if session is None:
                 logger.warning(
                     "agent %s has no SDK session attached; %d queued messages were not persisted",

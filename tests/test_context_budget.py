@@ -63,3 +63,24 @@ def test_count_tokens_fallback_on_error(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_count_tokens_empty_is_zero() -> None:
     assert context_budget.count_tokens("gpt-4o", "") == 0
+
+
+def test_context_window_respects_max_context_tokens_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context_budget._model_info.cache_clear()
+    monkeypatch.setattr(
+        "litellm.get_model_info",
+        lambda _model: {"max_input_tokens": 1_000_000, "max_output_tokens": 16_384},
+    )
+    settings = load_settings()
+    orig_max = settings.context.max_context_tokens
+    try:
+        settings.context.max_context_tokens = 220_000
+        assert context_budget.context_window("openai/qwen3-coder") == 220_000
+        # Ceiling never widens a smaller model window.
+        settings.context.max_context_tokens = 2_000_000
+        assert context_budget.context_window("openai/qwen3-coder") == 1_000_000
+    finally:
+        settings.context.max_context_tokens = orig_max
+        context_budget._model_info.cache_clear()

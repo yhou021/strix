@@ -200,12 +200,10 @@ async def test_child_completion_preserves_pending_approval_result_and_processes_
         assert coordinator.pending_counts["root"] == 0
         assert coordinator.statuses["root"] == "running"
         stored = cast("list[dict[str, Any]]", await session.get_items())
-        report_index = next(
-            i
-            for i, item in enumerate(stored)
-            if item.get("role") == "user" and "Observer" in str(item.get("content"))
-        )
-        assert stored.index(action_result) < report_index
+        observer_indices = [i for i, item in enumerate(stored) if "Observer" in str(item)]
+        # Persisted once via wait_for_agents's tool output (no duplicate user message).
+        assert len(observer_indices) == 1
+        assert stored.index(action_result) < observer_indices[0]
         assert "Observer" in str(model_inputs[-1])
         assert "message_arrived" in str(model_inputs[-1])
         assert not outputs
