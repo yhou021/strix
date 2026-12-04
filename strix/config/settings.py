@@ -198,7 +198,12 @@ class ContextSettings(BaseSettings):
         default=200_000, gt=0, alias="STRIX_CONTEXT_FALLBACK_TOKENS"
     )
     max_context_tokens: int | None = Field(default=None, gt=0, alias="STRIX_CONTEXT_MAX_TOKENS")
-    summary_max_tokens: int = Field(default=4_096, gt=0, alias="STRIX_CONTEXT_SUMMARY_TOKENS")
+    summary_max_tokens: int = Field(default=48_000, gt=0, alias="STRIX_CONTEXT_SUMMARY_TOKENS")
+    summary_extra_body: dict[str, Any] | None = Field(
+        default=None,
+        alias="STRIX_CONTEXT_SUMMARY_EXTRA_BODY",
+        repr=False,
+    )
     tool_output_max_tokens: int = Field(default=8_000, gt=0, alias="STRIX_TOOL_OUTPUT_MAX_TOKENS")
     tool_output_max_lines: int = Field(default=2_000, gt=0, alias="STRIX_TOOL_OUTPUT_MAX_LINES")
     # Floor above the truncation-notice size so a preview always fits.

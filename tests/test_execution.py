@@ -1984,3 +1984,75 @@ async def test_proactive_compaction_summary_failure_does_not_crash_agent(
         assert not outputs
     finally:
         session.close()
+
+
+@pytest.mark.asyncio
+async def test_reactive_overflow_uses_deterministic_fallback_when_summarize_returns_none(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When overflow hits and _summarize returns None, fallback rescues the run."""
+    coordinator = AgentCoordinator()
+    await coordinator.register("root", "strix", parent_id=None)
+    session = SQLiteSession("root", tmp_path / "agents.db")
+    await coordinator.attach_runtime("root", session=session, resumable=False)
+
+    stream_calls = 0
+
+    class _OverflowThenOkStream:
+        def __init__(self, *, should_fail: bool) -> None:
+            self._should_fail = should_fail
+            self.run_loop_exception: BaseException | None = None
+            self.raw_responses: list[Any] = []
+
+        async def stream_events(self) -> Any:
+            if self._should_fail:
+                raise _vllm_overflow_error()
+            for _ in ():
+                yield None
+
+        def to_input_list(self) -> list[Any]:
+            return []
+
+    def _fake_run_streamed(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal stream_calls
+        stream_calls += 1
+        return _OverflowThenOkStream(should_fail=stream_calls == 1)
+
+    async def _empty_summarize(*_args: Any, **_kwargs: Any) -> str | None:
+        return None
+
+    monkeypatch.setattr(execution.Runner, "run_streamed", _fake_run_streamed)
+    monkeypatch.setattr(compaction_mod, "_summarize", _empty_summarize)
+    monkeypatch.setattr(compaction_mod, "context_window", lambda _m: 8_000)
+    monkeypatch.setattr(compaction_mod, "output_limit", lambda _m: 0)
+    monkeypatch.setattr(compaction_mod, "count_tokens", lambda _m, t: len(t))
+
+    try:
+        await session.add_items(
+            [
+                {"role": "user", "content": "scan target " + "x" * 1_000},
+                {"role": "assistant", "content": "found vuln in /admin"},
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": "checking next endpoint"},
+            ]
+        )
+        result = await execution._run_cycle(
+            MagicMock(),
+            coordinator,
+            "root",
+            input_data=[],
+            run_config=RunConfig(model="openai/vllm-model", tracing_disabled=True),
+            context={"coordinator": coordinator, "agent_id": "root"},
+            max_turns=10,
+            session=session,
+            interactive=False,
+            event_sink=None,
+            hooks=None,
+        )
+        assert result is not None
+        assert stream_calls == 2
+        items = await session.get_items()
+        assert items[0]["content"].startswith(compaction_mod._CHECKPOINT_TAG)
+        assert "Compaction fallback" in items[0]["content"]
+    finally:
+        session.close()

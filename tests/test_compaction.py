@@ -10,7 +10,11 @@ import pytest
 from litellm.exceptions import BadRequestError, ContextWindowExceededError, RateLimitError
 from openai import APIStatusError
 from openai import BadRequestError as OpenAIBadRequestError
-from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+from openai.types.responses import (
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseReasoningItem,
+)
 
 from strix.config import ContextSettings
 from strix.llm import compaction
@@ -518,3 +522,234 @@ async def test_maybe_compact_skips_when_no_room_to_summarise(
     assert await compaction.maybe_compact(session, model="m", force=True) is False
     assert not captured
     assert await session.get_items() == before
+
+
+@pytest.mark.asyncio
+async def test_summarize_merges_summary_extra_body_and_strips_max_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=4_000)
+    monkeypatch.setattr(
+        compaction,
+        "load_settings",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(
+                api_key=None,
+                api_base=None,
+                timeout=1,
+                extra_headers=None,
+                extra_body={"max_tokens": 32_768, "service_tier": "flex"},
+            ),
+            context=SimpleNamespace(
+                summary_extra_body={
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "max_tokens": 999,
+                }
+            ),
+        ),
+    )
+    captured: dict[str, Any] = {}
+    _patch_summary(monkeypatch, "S", captured)
+
+    assert await compaction._summarize("openai/qwen3-coder", "p", 8_192) == "S"
+    settings = captured["model_settings"]
+    assert settings.max_tokens == 8_192
+    assert settings.extra_body == {
+        "service_tier": "flex",
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+@pytest.mark.asyncio
+async def test_summarize_retries_without_summary_extra_body_on_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=4_000)
+    monkeypatch.setattr(
+        compaction,
+        "load_settings",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(
+                api_key=None,
+                api_base=None,
+                timeout=1,
+                extra_headers=None,
+                extra_body={"service_tier": "flex"},
+            ),
+            context=SimpleNamespace(
+                summary_extra_body={"chat_template_kwargs": {"enable_thinking": False}}
+            ),
+        ),
+    )
+    seen_extra_bodies: list[Any] = []
+
+    class RejectExtraBodyModel:
+        async def get_response(self, **kwargs: Any) -> Any:
+            seen_extra_bodies.append(kwargs["model_settings"].extra_body)
+            if len(seen_extra_bodies) == 1:
+                raise OpenAIBadRequestError(
+                    "Unrecognized request argument supplied: chat_template_kwargs",
+                    response=httpx.Response(400, request=httpx.Request("POST", "https://api.test")),
+                    body={"error": {"message": "Unrecognized request argument"}},
+                )
+            return SimpleNamespace(
+                output=[
+                    ResponseOutputMessage(
+                        id="msg_ok",
+                        type="message",
+                        role="assistant",
+                        status="completed",
+                        content=[ResponseOutputText(type="output_text", text="OK", annotations=[])],
+                    )
+                ]
+            )
+
+    class Provider:
+        def get_model(self, _model_name: str | None) -> Any:
+            return RejectExtraBodyModel()
+
+    monkeypatch.setattr(compaction, "StrixProvider", Provider)
+    assert await compaction._summarize("openai/gpt-4o", "p", 4_096) == "OK"
+    assert seen_extra_bodies == [
+        {"service_tier": "flex", "chat_template_kwargs": {"enable_thinking": False}},
+        {"service_tier": "flex"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_summarize_retries_with_higher_budget_when_reasoning_starved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=200_000)
+    monkeypatch.setattr(
+        compaction,
+        "load_settings",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(
+                api_key=None,
+                api_base=None,
+                timeout=1,
+                extra_headers=None,
+                extra_body=None,
+            ),
+            context=SimpleNamespace(summary_extra_body=None),
+        ),
+    )
+    calls: list[dict[str, Any]] = []
+
+    class ReasoningStarvedModel:
+        async def get_response(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            if len(calls) == 1:
+                # First call exhausts 4096 tokens inside reasoning with zero text content.
+                return SimpleNamespace(
+                    output=[ResponseReasoningItem(id="r1", type="reasoning", summary=[])],
+                    usage=SimpleNamespace(output_tokens=4_096),
+                )
+            return SimpleNamespace(
+                output=[
+                    ResponseOutputMessage(
+                        id="msg_retry",
+                        type="message",
+                        role="assistant",
+                        status="completed",
+                        content=[
+                            ResponseOutputText(
+                                type="output_text", text="RECOVERED SUMMARY", annotations=[]
+                            )
+                        ],
+                    )
+                ],
+                usage=SimpleNamespace(output_tokens=1_200),
+            )
+
+    class Provider:
+        def get_model(self, _model_name: str | None) -> Any:
+            return ReasoningStarvedModel()
+
+    monkeypatch.setattr(compaction, "StrixProvider", Provider)
+    result = await compaction._summarize(
+        "openai/qwen3-thinking", "summarize this", 4_096, max_retry_tokens=16_384
+    )
+    assert result == "RECOVERED SUMMARY"
+    assert len(calls) == 2
+    assert calls[0]["model_settings"].max_tokens == 4_096
+    assert calls[1]["model_settings"].max_tokens == 16_384
+    assert "Keep any internal reasoning extremely brief" in calls[1]["input"]
+
+
+@pytest.mark.asyncio
+async def test_maybe_compact_fallback_on_failure_preserves_prior_checkpoint_and_recent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=60, window=4_000)
+
+    class EmptyModel:
+        async def get_response(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(output=[], usage=SimpleNamespace(output_tokens=0))
+
+    class EmptyProvider:
+        def get_model(self, _model_name: str | None) -> Any:
+            return EmptyModel()
+
+    monkeypatch.setattr(compaction, "StrixProvider", EmptyProvider)
+    prior = compaction._checkpoint_item("CRITICAL FINDING: SQLi in /api/login")
+    session = FakeSession([prior, *_turns(12)])
+
+    assert (
+        await compaction.maybe_compact(session, model="m", force=True, fallback_on_failure=True)
+        is True
+    )
+    compacted = await session.get_items()
+    assert compacted[0]["content"].startswith(compaction._CHECKPOINT_TAG)
+    assert "Compaction fallback" in compacted[0]["content"]
+    assert "CRITICAL FINDING: SQLi in /api/login" in compacted[0]["content"]
+    assert len(compacted) < 1 + len(_turns(12))
+    assert not _has_orphan_tool_output(compacted)
+
+
+@pytest.mark.asyncio
+async def test_maybe_compact_single_oversized_item_truncates_on_forced_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=500, window=4_000)
+    session = FakeSession([{"role": "user", "content": "A" * 20_000}])
+
+    assert (
+        await compaction.maybe_compact(session, model="m", force=True, fallback_on_failure=True)
+        is True
+    )
+    items = await session.get_items()
+    assert len(items) == 1
+    assert len(items[0]["content"]) <= 4_000
+    assert compaction._HEAD_TRUNCATED_MARKER in items[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_maybe_compact_proactive_failure_cooldown_avoids_per_turn_spam(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=10_000)
+    # Give a buffer so used (~5k) is above budget (4k) but below critical threshold (7k).
+    context = compaction.load_settings().context
+    context.compact_buffer_tokens = 6_000
+    summarize_calls = 0
+
+    async def _empty_summarize(*_args: Any, **_kwargs: Any) -> str | None:
+        nonlocal summarize_calls
+        summarize_calls += 1
+        return None
+
+    monkeypatch.setattr(compaction, "_summarize", _empty_summarize)
+    # Total size ~5,000 tokens (above 4,000 budget, below 7,000 critical threshold).
+    session = FakeSession([{"role": "user", "content": "z" * 500} for _ in range(10)])
+
+    assert await compaction.maybe_compact(session, model="m") is False
+    assert summarize_calls == 1
+    # Next 3 calls are skipped during cooldown.
+    for _ in range(compaction._PROACTIVE_FAILURE_COOLDOWN):
+        assert await compaction.maybe_compact(session, model="m") is False
+    assert summarize_calls == 1
+    # Call after cooldown elapses retries summarization.
+    assert await compaction.maybe_compact(session, model="m") is False
+    assert summarize_calls == 2

@@ -12,12 +12,17 @@ from __future__ import annotations
 import logging
 from functools import cache
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelProvider, ModelTracing
 from openai import APIStatusError
 from openai import BadRequestError as OpenAIBadRequestError
-from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+from openai.types.responses import (
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseReasoningItem,
+)
 
 from strix.config import load_settings
 from strix.config.models import StrixProvider
@@ -44,6 +49,13 @@ _SUMMARY_WINDOW_HEADROOM = 0.85
 _SUMMARY_PROMPT_SLACK_TOKENS = 512
 _OVERFLOW_STATUS_CODES = frozenset({400, 413, 422})
 _MAX_ERROR_CHAIN_DEPTH = 8
+_PROACTIVE_FAILURE_COOLDOWN = 3
+_CONCISE_THINKING_RETRY_PREFIX = (
+    "IMPORTANT: Keep any internal reasoning extremely brief (at most a few sentences) "
+    "and immediately output the complete Markdown summary.\n\n"
+)
+
+_proactive_cooldowns: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
 
 
 # Providers that don't type overflow errors (OpenRouter and self-hosted vLLM/OpenAI
@@ -357,8 +369,10 @@ def _fit_to_tokens(model: str, text: str, max_tokens: int) -> str:
 
 
 def _summary_output_tokens(model: str) -> int:
-    """Summary output allowance, capped at the model's own output limit."""
-    return min(load_settings().context.summary_max_tokens, output_limit(model))
+    """Summary output allowance, capped at the model's output limit and 1/4 window."""
+    configured = load_settings().context.summary_max_tokens
+    window_cap = max(1, context_window(model) // 4)
+    return min(configured, output_limit(model), window_cap)
 
 
 def _summary_input_budget(model: str, previous: str | None) -> int:
@@ -415,33 +429,182 @@ def _extract_text(response: ModelResponse) -> str:
     return "".join(parts)
 
 
-async def _summarize(
-    model: str, prompt: str, max_tokens: int, provider: ModelProvider | None = None
-) -> str | None:
-    llm = load_settings().llm
-    extra_body: dict[str, Any] | None = None
-    if llm.extra_body:
-        extra_body = {
-            k: v
-            for k, v in llm.extra_body.items()
-            if k not in ("max_tokens", "max_completion_tokens")
-        } or None
-    model_settings = make_model_settings(
-        None,
-        model_name=model,
-        request_timeout=llm.timeout,
-        prompt_cache=False,
-        extra_headers=llm.extra_headers,
-        extra_body=extra_body,
-        has_tools=False,
-    ).resolve(ModelSettings(max_tokens=max_tokens))
+def _has_reasoning_output(response: ModelResponse) -> bool:
+    return any(isinstance(item, ResponseReasoningItem) for item in response.output)
+
+
+def _response_output_tokens(response: ModelResponse) -> int:
+    usage = getattr(response, "usage", None)
+    tokens = getattr(usage, "output_tokens", 0)
+    return int(tokens) if isinstance(tokens, int) else 0
+
+
+def _is_reasoning_starved(response: ModelResponse, max_tokens: int) -> bool:
+    """Whether an empty-content reply likely spent its output budget on reasoning."""
+    return _has_reasoning_output(response) or (
+        max_tokens > 0 and _response_output_tokens(response) >= max_tokens
+    )
+
+
+def _is_non_overflow_bad_request(exc: BaseException) -> bool:
+    if is_context_overflow(exc):
+        return False
+    return isinstance(exc, OpenAIBadRequestError) or (
+        isinstance(exc, APIStatusError) and getattr(exc, "status_code", None) == 400
+    )
+
+
+def _clean_extra_body(
+    base: dict[str, Any] | None,
+    override: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    excluded = ("max_tokens", "max_completion_tokens")
+    merged = {
+        k: v
+        for src in (base, override)
+        if src
+        for k, v in src.items()
+        if k not in excluded
+    }
+    return merged or None
+
+
+def _strip_checkpoint_wrapper(previous: str) -> str:
+    text = previous.strip()
+    if text.startswith(_CHECKPOINT_TAG):
+        parts = text.split("\n\n", 1)
+        text = parts[1] if len(parts) > 1 else text[len(_CHECKPOINT_TAG) :]
+    end_tag = "</conversation-checkpoint>"
+    if text.endswith(end_tag):
+        text = text[: -len(end_tag)]
+    return text.strip()
+
+
+def _fallback_summary(
+    model: str,
+    head: list[Any],
+    previous: str | None,
+    max_tokens: int,
+) -> str:
+    """Build a deterministic local checkpoint when LLM summarisation is unavailable."""
+    budget = max(512, max_tokens)
+    header = (
+        "[Compaction fallback: automated LLM summarisation was unavailable, "
+        "so earlier turns were condensed deterministically below.]"
+    )
+    sections: list[str] = [header]
+    remaining = max(256, budget - count_tokens(model, header) - 64)
+
+    if previous:
+        prior_body = _strip_checkpoint_wrapper(previous)
+        if prior_body:
+            prior_budget = max(256, remaining // 2)
+            fitted_prior = _fit_to_tokens(model, prior_body, prior_budget)
+            prior_section = f"## Prior Checkpoint\n{fitted_prior}"
+            sections.append(prior_section)
+            remaining = max(256, remaining - count_tokens(model, prior_section) - 32)
+
+    non_checkpoint_head = [
+        item
+        for item in head
+        if not (
+            isinstance(item, dict)
+            and item.get("role") == "user"
+            and _content_text(item.get("content")).startswith(_CHECKPOINT_TAG)
+        )
+    ]
+    serialized = _serialize_items(non_checkpoint_head)
+    if serialized:
+        fitted_turns = _fit_to_tokens(model, serialized, remaining)
+        sections.append(f"## Condensed Earlier Turns\n{fitted_turns}")
+
+    return _fit_to_tokens(model, "\n\n".join(sections), budget)
+
+
+async def _compact_single_oversized_item(
+    session: Session,
+    items: list[Any],
+    *,
+    model: str,
+    target_tokens: int,
+) -> bool:
+    """Shrink a single oversized message (e.g. massive initial input) on forced overflow."""
+    if len(items) != 1 or not isinstance(items[0], dict):
+        return False
+    content = items[0].get("content")
+    if not isinstance(content, str) or not content:
+        return False
+    current_tokens = count_tokens(model, content)
+    shrink_to = min(max(512, target_tokens), max(512, int(current_tokens * 0.6)))
+    if shrink_to >= current_tokens:
+        return False
+    fitted = _fit_to_tokens(model, content, shrink_to)
+    if fitted == content:
+        return False
+    new_item = {**items[0], "content": fitted}
+    rewritten = await replace_session_items(session, [new_item], expected_len=1)
+    if rewritten:
+        logger.warning(
+            "truncated oversized single session item for %s (~%d -> ~%d tok) after overflow",
+            model,
+            current_tokens,
+            count_tokens(model, fitted),
+        )
+    return rewritten
+
+
+def _cooldown_get(session: Session) -> int:
     try:
-        response = (
+        return _proactive_cooldowns.get(session, 0)
+    except TypeError:
+        return 0
+
+
+def _cooldown_set(session: Session, turns: int) -> None:
+    try:
+        if turns <= 0:
+            _proactive_cooldowns.pop(session, None)
+        else:
+            _proactive_cooldowns[session] = turns
+    except TypeError:
+        pass
+
+
+async def _summarize(
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    provider: ModelProvider | None = None,
+    *,
+    max_retry_tokens: int | None = None,
+) -> str | None:
+    settings = load_settings()
+    llm = settings.llm
+    context = getattr(settings, "context", None)
+    summary_extra_body = getattr(context, "summary_extra_body", None) if context else None
+    extra_body = _clean_extra_body(llm.extra_body, summary_extra_body)
+    fallback_extra_body = _clean_extra_body(llm.extra_body)
+
+    async def _call(
+        call_prompt: str,
+        call_max_tokens: int,
+        call_extra_body: dict[str, Any] | None,
+    ) -> ModelResponse:
+        model_settings = make_model_settings(
+            None,
+            model_name=model,
+            request_timeout=llm.timeout,
+            prompt_cache=False,
+            extra_headers=llm.extra_headers,
+            extra_body=call_extra_body,
+            has_tools=False,
+        ).resolve(ModelSettings(max_tokens=call_max_tokens))
+        return (
             await (provider or StrixProvider())
             .get_model(model)
             .get_response(
                 system_instructions=None,
-                input=prompt,
+                input=call_prompt,
                 model_settings=model_settings,
                 tools=[],
                 output_schema=None,
@@ -452,14 +615,119 @@ async def _summarize(
                 prompt=None,
             )
         )
-    except Exception:
-        logger.exception("compaction summary call failed for model %s", model)
-        return None
+
+    active_extra_body = extra_body
+    try:
+        response = await _call(prompt, max_tokens, active_extra_body)
+    except Exception as exc:
+        if summary_extra_body and _is_non_overflow_bad_request(exc):
+            logger.warning(
+                "compaction summary rejected summary_extra_body for %s; retrying without it: %s",
+                model,
+                exc,
+            )
+            active_extra_body = fallback_extra_body
+            try:
+                response = await _call(prompt, max_tokens, active_extra_body)
+            except Exception:
+                logger.exception("compaction summary call failed for model %s", model)
+                return None
+        else:
+            logger.exception("compaction summary call failed for model %s", model)
+            return None
+
     content = _extract_text(response).strip()
-    if not content:
-        logger.warning("compaction summary returned no content")
-        return None
-    return content
+    if content:
+        return content
+
+    if _is_reasoning_starved(response, max_tokens):
+        retry_cap = (
+            max_retry_tokens
+            if max_retry_tokens is not None
+            else max(output_limit(model), 48_000)
+        )
+        retry_max_tokens = min(max(max_tokens * 4, 48_000), retry_cap)
+        if retry_max_tokens > max_tokens:
+            logger.warning(
+                "compaction summary for %s exhausted max_tokens=%d without producing text "
+                "(likely consumed by reasoning); retrying with max_tokens=%d",
+                model,
+                max_tokens,
+                retry_max_tokens,
+            )
+            try:
+                retry_response = await _call(
+                    _CONCISE_THINKING_RETRY_PREFIX + prompt,
+                    retry_max_tokens,
+                    active_extra_body,
+                )
+                retry_content = _extract_text(retry_response).strip()
+                if retry_content:
+                    return retry_content
+            except Exception:
+                logger.exception("compaction summary retry failed for model %s", model)
+                return None
+
+    logger.warning("compaction summary returned no content")
+    return None
+
+
+async def _build_or_fallback_summary(
+    *,
+    model: str,
+    window: int,
+    head: list[Any],
+    recent_len: int,
+    total_len: int,
+    fallback_on_failure: bool,
+    provider: ModelProvider | None,
+) -> str | None:
+    previous = _previous_summary(head)
+    input_budget = _summary_input_budget(model, previous)
+    summary_tokens = _summary_output_tokens(model)
+    summary: str | None = None
+
+    if input_budget <= 0:
+        logger.warning(
+            "skipping LLM compaction summary for %s: no room within its context window",
+            model,
+        )
+    else:
+        serialized_head = _fit_to_tokens(model, _serialize_items(head), input_budget)
+        summary_prompt = _build_summary_prompt(serialized_head, previous)
+        prompt_tokens = count_tokens(model, summary_prompt)
+        effective_window = int(window * _SUMMARY_WINDOW_HEADROOM)
+        retry_room = max(
+            summary_tokens,
+            effective_window - prompt_tokens - _SUMMARY_PROMPT_SLACK_TOKENS,
+        )
+        max_retry_tokens = min(retry_room, max(output_limit(model), summary_tokens, 48_000))
+        summary = await _summarize(
+            model,
+            summary_prompt,
+            summary_tokens,
+            provider,
+            max_retry_tokens=max_retry_tokens,
+        )
+
+    if summary is not None or not fallback_on_failure:
+        return summary
+
+    logger.warning(
+        "using deterministic fallback compaction for %s (%d items -> summary + %d recent)",
+        model,
+        total_len,
+        recent_len,
+    )
+    return _fallback_summary(model, head, previous, min(16_384, max(1_024, summary_tokens)))
+
+
+def _should_skip_for_cooldown(session: Session, *, used: int, window: int, reserve: int) -> bool:
+    remaining = _cooldown_get(session)
+    if remaining > 0 and used < window - (reserve // 2):
+        _cooldown_set(session, remaining - 1)
+        return True
+    return False
 
 
 async def maybe_compact(
@@ -469,12 +737,15 @@ async def maybe_compact(
     instructions: str = "",
     tools_text: str = "",
     force: bool = False,
+    fallback_on_failure: bool = False,
     provider: ModelProvider | None = None,
 ) -> bool:
     """Compact ``session`` if it is near the model's context window.
 
     Returns ``True`` when the session was rewritten. ``force`` skips the size
-    check (used after a provider context-overflow error).
+    check (used after a provider context-overflow error). When
+    ``fallback_on_failure`` is True, deterministic extractive compaction is used
+    if LLM summarisation fails so the agent can recover instead of crashing.
     """
     context = load_settings().context
     if not context.auto_compact and not force:
@@ -482,45 +753,56 @@ async def maybe_compact(
 
     async with session_write_lock(session):
         items = list(await session.get_items())
-    min_items = 2 if force else _MIN_ITEMS_TO_COMPACT
-    if len(items) < min_items:
-        return False
 
     window = context_window(model)
     reserve = max(context.compact_buffer_tokens, output_limit(model))
     budget = max(context.keep_tokens, window - reserve)
     base_text = "\n".join(part for part in (instructions, tools_text) if part)
-    used = count_tokens(model, base_text) + _estimate_items_tokens(model, items)
-    if not force and used <= budget:
+    base_tokens = count_tokens(model, base_text)
+    used = base_tokens + _estimate_items_tokens(model, items)
+
+    if force and fallback_on_failure and len(items) == 1:
+        target = max(512, budget - base_tokens)
+        return await _compact_single_oversized_item(
+            session, items, model=model, target_tokens=target
+        )
+
+    min_items = 2 if force else _MIN_ITEMS_TO_COMPACT
+    if (
+        len(items) < min_items
+        or (not force and used <= budget)
+        or (
+            not force
+            and _should_skip_for_cooldown(session, used=used, window=window, reserve=reserve)
+        )
+    ):
         return False
 
     split = _select_split(model, items, context.keep_tokens)
     if split == 0 and force and len(items) >= 2:
         split = _fallback_forced_split(items)
     head, recent = items[:split], items[split:]
-    previous = _previous_summary(head)
-    input_budget = _summary_input_budget(model, previous)
-    if not head or input_budget <= 0:
-        # Nothing to summarise, or no room for even the summary request itself.
-        if head:
-            logger.warning(
-                "skipping compaction for %s: no room to summarise within its context window", model
-            )
+    if not head:
         return False
 
-    serialized_head = _fit_to_tokens(model, _serialize_items(head), input_budget)
-    summary = await _summarize(
-        model,
-        _build_summary_prompt(serialized_head, previous),
-        _summary_output_tokens(model),
-        provider,
+    summary = await _build_or_fallback_summary(
+        model=model,
+        window=window,
+        head=head,
+        recent_len=len(recent),
+        total_len=len(items),
+        fallback_on_failure=fallback_on_failure,
+        provider=provider,
     )
     if summary is None:
+        if not force:
+            _cooldown_set(session, _PROACTIVE_FAILURE_COOLDOWN)
         return False
 
     new_items = [_checkpoint_item(summary), *recent]
     rewritten = await replace_session_items(session, new_items, expected_len=len(items))
     if rewritten:
+        _cooldown_set(session, 0)
         logger.info(
             "compacted %s: %d items (~%d tok) -> %d items (summary + %d recent)",
             model,

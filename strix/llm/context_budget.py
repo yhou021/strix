@@ -24,7 +24,7 @@ _STRIPPABLE_PREFIXES = (
     "ollama_chat/",
 )
 
-_DEFAULT_OUTPUT_TOKENS = 8_192
+_DEFAULT_OUTPUT_TOKENS = 48_000
 
 
 def _lookup_key(model: str) -> str:

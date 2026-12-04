@@ -20,6 +20,7 @@ from strix.config.models import (
     routes_through_litellm,
 )
 from strix.core.sessions import scrub_images_from_items
+from strix.llm.context_budget import count_tokens
 
 
 if TYPE_CHECKING:
@@ -339,6 +340,134 @@ def _prompt_cache_extra_args(model_name: str) -> dict[str, Any] | None:
     }
 
 
+_INHERITED_TOOL_FIELD_MAX_CHARS = 2_000
+_INHERITED_HISTORY_TRUNCATED_MARKER = (
+    "\n\n[... middle of inherited parent history omitted to fit child context budget ...]\n\n"
+)
+
+
+def _trim_inherited_item(item: Any) -> Any:
+    """Return a compact copy of a parent history item for child inheritance."""
+    if not isinstance(item, dict):
+        return item
+    item_type = item.get("type")
+    if item_type == "function_call":
+        args = item.get("arguments")
+        if isinstance(args, str) and len(args) > _INHERITED_TOOL_FIELD_MAX_CHARS:
+            return {**item, "arguments": f"{args[:_INHERITED_TOOL_FIELD_MAX_CHARS]}\n[truncated]"}
+    elif item_type == "function_call_output":
+        output = item.get("output")
+        if isinstance(output, str) and len(output) > _INHERITED_TOOL_FIELD_MAX_CHARS:
+            return {**item, "output": f"{output[:_INHERITED_TOOL_FIELD_MAX_CHARS]}\n[truncated]"}
+    return item
+
+
+def _is_checkpoint_item(item: Any) -> bool:
+    if not isinstance(item, dict) or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    return isinstance(content, str) and content.startswith("<conversation-checkpoint>")
+
+
+def _fit_inherited_text(model: str, text: str, max_tokens: int) -> str:
+    if count_tokens(model, text) <= max_tokens:
+        return text
+    budget_chars = max_tokens * 4
+    head_chars = budget_chars // 2
+    tail_chars = budget_chars - head_chars
+    candidate = (
+        text[:head_chars] + _INHERITED_HISTORY_TRUNCATED_MARKER + text[len(text) - tail_chars :]
+    )
+    while count_tokens(model, candidate) > max_tokens and (head_chars > 0 or tail_chars > 0):
+        head_chars = int(head_chars * 0.8)
+        tail_chars = int(tail_chars * 0.8)
+        candidate = (
+            text[:head_chars]
+            + _INHERITED_HISTORY_TRUNCATED_MARKER
+            + text[len(text) - tail_chars :]
+        )
+    return candidate
+
+
+def _select_inherited_tail(
+    trimmed: list[Any], model: str, max_history_tokens: int
+) -> list[Any]:
+    checkpoint: Any | None = None
+    rest: list[Any] = []
+    for item in trimmed:
+        if _is_checkpoint_item(item):
+            checkpoint = item
+        else:
+            rest.append(item)
+
+    kept_tail: list[Any] = []
+    used = (
+        count_tokens(model, json.dumps(checkpoint, ensure_ascii=False, default=str))
+        if checkpoint is not None
+        else 0
+    )
+    overhead = 64  # omission marker + JSON list brackets
+    for item in reversed(rest):
+        item_tokens = count_tokens(model, json.dumps(item, ensure_ascii=False, default=str)) + 4
+        if used + item_tokens + overhead > max_history_tokens and kept_tail:
+            break
+        kept_tail.append(item)
+        used += item_tokens
+    kept_tail.reverse()
+
+    omitted = len(rest) - len(kept_tail)
+    assembled: list[Any] = []
+    if checkpoint is not None:
+        assembled.append(checkpoint)
+    if omitted > 0:
+        assembled.append(
+            {
+                "role": "system",
+                "content": (
+                    f"[... {omitted} earlier parent history item(s) omitted to fit "
+                    "child context window ...]"
+                ),
+            }
+        )
+    assembled.extend(kept_tail)
+    return assembled
+
+
+def _render_inherited_history(
+    parent_history: list[Any],
+    *,
+    model: str | None = None,
+    max_history_tokens: int | None = None,
+) -> str:
+    scrubbed = scrub_images_from_items(parent_history)
+    if max_history_tokens is None or model is None:
+        return json.dumps(scrubbed, ensure_ascii=False, default=str)
+    if max_history_tokens <= 0:
+        return ""
+
+    # Parent reasoning traces are large scratchpads; children only need actions/results.
+    filtered = [
+        item
+        for item in scrubbed
+        if not (isinstance(item, dict) and item.get("type") == "reasoning")
+    ]
+    if not filtered:
+        return ""
+
+    rendered = json.dumps(filtered, ensure_ascii=False, default=str)
+    if count_tokens(model, rendered) <= max_history_tokens:
+        return rendered
+
+    trimmed = [_trim_inherited_item(item) for item in filtered]
+    rendered = json.dumps(trimmed, ensure_ascii=False, default=str)
+    if count_tokens(model, rendered) <= max_history_tokens:
+        return rendered
+
+    assembled = _select_inherited_tail(trimmed, model, max_history_tokens)
+    rendered = json.dumps(assembled, ensure_ascii=False, default=str)
+    return _fit_inherited_text(model, rendered, max_history_tokens)
+
+
 def child_initial_input(
     *,
     name: str,
@@ -347,6 +476,8 @@ def child_initial_input(
     task: str,
     parent_history: list[Any],
     finish_tool: str = "agent_finish",
+    model: str | None = None,
+    max_history_tokens: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build the initial input for a child agent as a single user message.
 
@@ -357,18 +488,19 @@ def child_initial_input(
     """
     parts: list[str] = []
     if parent_history:
-        rendered = json.dumps(
-            scrub_images_from_items(parent_history),
-            ensure_ascii=False,
-            default=str,
+        rendered = _render_inherited_history(
+            parent_history,
+            model=model,
+            max_history_tokens=max_history_tokens,
         )
-        parts.append(
-            "== Inherited context from parent (background only) ==\n"
-            f"{rendered}\n"
-            "== End of inherited context ==\n"
-            "Use the above as background only; do not continue the "
-            "parent's work. Your task follows.",
-        )
+        if rendered:
+            parts.append(
+                "== Inherited context from parent (background only) ==\n"
+                f"{rendered}\n"
+                "== End of inherited context ==\n"
+                "Use the above as background only; do not continue the "
+                "parent's work. Your task follows.",
+            )
     parts.append(
         f"You are agent {name} ({child_id}); your parent is {parent_id}. "
         f"Maintain your own identity. Call {finish_tool} when your task "

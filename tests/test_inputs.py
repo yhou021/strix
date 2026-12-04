@@ -8,6 +8,7 @@ from typing import Any
 import litellm
 import pytest
 
+from strix.core import inputs as inputs_mod
 from strix.core.inputs import (
     build_root_task,
     build_scan_targets,
@@ -506,3 +507,57 @@ def test_reasoning_effort_sent_as_configured_and_none_omitted() -> None:
     settings = make_model_settings("high", model_name="gpt-daybreak-blue-latest")
     assert settings.reasoning is not None
     assert settings.reasoning.effort == "high"
+
+
+def test_child_initial_input_bounds_parent_history_and_strips_reasoning(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(inputs_mod, "count_tokens", lambda _m, t: len(t))
+    history = [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "R" * 5_000}]},
+        {"role": "user", "content": "old turn " + "a" * 3_000},
+        {"role": "assistant", "content": "recent finding: IDOR on /api/users"},
+    ]
+    result = child_initial_input(
+        **_child_kwargs(history),
+        model="openai/test-model",
+        max_history_tokens=600,
+    )
+    content = result[0]["content"]
+    assert "RRRRR" not in content
+    assert "recent finding: IDOR on /api/users" in content
+    assert "earlier parent history item(s) omitted" in content
+
+
+def test_child_initial_input_preserves_checkpoint_when_dropping_old_history(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setattr(inputs_mod, "count_tokens", lambda _m, t: len(t))
+    history = [
+        {
+            "role": "user",
+            "content": "<conversation-checkpoint>\nKEEP THIS FINDING\n</conversation-checkpoint>",
+        },
+        {"role": "user", "content": "stale " + "b" * 3_000},
+        {"role": "assistant", "content": "latest step"},
+    ]
+    result = child_initial_input(
+        **_child_kwargs(history),
+        model="openai/test-model",
+        max_history_tokens=400,
+    )
+    content = result[0]["content"]
+    assert "KEEP THIS FINDING" in content
+    assert "latest step" in content
+
+
+def test_child_initial_input_omits_history_when_budget_is_zero() -> None:
+    history = [{"role": "assistant", "content": "huge parent history"}]
+    result = child_initial_input(
+        **_child_kwargs(history),
+        model="openai/test-model",
+        max_history_tokens=0,
+    )
+    content = result[0]["content"]
+    assert "Inherited context" not in content
+    assert "Audit the login flow." in content

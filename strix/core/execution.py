@@ -22,7 +22,7 @@ from openai import (
     APITimeoutError,
 )
 
-from strix.config import codex
+from strix.config import codex, load_settings
 from strix.config.models import provider_quota_pause
 from strix.core.hooks import (
     SUBAGENT_TURN_LIMITS_KEY,
@@ -44,6 +44,7 @@ from strix.core.sessions import (
 )
 from strix.llm import request_log
 from strix.llm.compaction import is_context_overflow, maybe_compact
+from strix.llm.context_budget import context_window, count_tokens, output_limit
 from strix.skills import skill_turn_limit
 
 
@@ -133,7 +134,12 @@ def _agent_tools_text(agent: Any) -> str:
 
 
 async def _compact_session(
-    agent: Any, session: Session, run_config: RunConfig, *, force: bool
+    agent: Any,
+    session: Session,
+    run_config: RunConfig,
+    *,
+    force: bool,
+    fallback_on_failure: bool = False,
 ) -> bool:
     model = _run_config_model(run_config)
     if session is None or model is None:
@@ -144,9 +150,34 @@ async def _compact_session(
         instructions=_agent_instructions(agent),
         tools_text=_agent_tools_text(agent),
         force=force,
+        fallback_on_failure=fallback_on_failure,
         # The root agent's model has its own route, not the process-wide one.
         provider=run_config.model_provider,
     )
+
+
+def _child_inherited_history_budget(
+    child_agent: Any, run_config: RunConfig, task: str
+) -> tuple[str | None, int | None]:
+    """Token cap for a child's inherited parent history so Turn 1 never overflows."""
+    model = _run_config_model(run_config)
+    if model is None:
+        agent_model = getattr(child_agent, "model", None)
+        model = agent_model if isinstance(agent_model, str) else None
+    if model is None:
+        return None, None
+    context = load_settings().context
+    window = context_window(model)
+    reserve = max(context.compact_buffer_tokens, output_limit(model))
+    overhead_text = "\n".join(
+        part
+        for part in (_agent_instructions(child_agent), _agent_tools_text(child_agent), task)
+        if part
+    )
+    available = max(0, window - reserve - count_tokens(model, overhead_text))
+    # Cap inherited history to half of the child's remaining usable window so it
+    # starts with plenty of room for its own tool calls before needing compaction.
+    return model, available // 2
 
 
 _TEXT_ONLY_IMAGE_TEXT = "[error: this model cannot view images; use `snapshot -i` instead]"
@@ -489,6 +520,11 @@ async def spawn_child_agent(
         effort=effort if child_model is not None else None,
     )
 
+    history_model, max_history_tokens = (
+        _child_inherited_history_budget(child_agent, run_config, task)
+        if parent_history
+        else (None, None)
+    )
     await _start_child_runner(
         parent_ctx=parent_ctx,
         coordinator=coordinator,
@@ -510,6 +546,8 @@ async def spawn_child_agent(
             task=task,
             parent_history=parent_history,
             finish_tool=subagent_finish_tool(parent_ctx),
+            model=history_model,
+            max_history_tokens=max_history_tokens,
         ),
         event_sink=event_sink,
         hooks=hooks,
@@ -1023,7 +1061,9 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                 and is_context_overflow(exc)
             ):
                 try:
-                    compacted = await _compact_session(agent, session, run_config, force=True)
+                    compacted = await _compact_session(
+                        agent, session, run_config, force=True, fallback_on_failure=True
+                    )
                 except Exception:
                     logger.exception("overflow compaction recovery failed for %s", agent_id)
                     compacted = False
