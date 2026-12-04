@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +18,56 @@ logger = logging.getLogger(__name__)
 
 
 SandboxBackend = Callable[..., Awaitable[tuple[Any, Any]]]
+
+_WORKSPACE_READY_TIMEOUT_S = 120.0
+_WORKSPACE_READY_POLL_S = 0.25
+_WORKSPACE_READY_PROBE_TIMEOUT_S = 10.0
+
+# Wait until the container's entrypoint UID remap (when active) has updated
+# /etc/passwd and chowned /workspace. Without this, an immediate write after
+# session.start() (such as staging --workspace-file archives) races with
+# `chown -R /home/pentester` and fails with EACCES as the remapped UID.
+_WORKSPACE_READY_SCRIPT = (
+    'if [ -n "${STRIX_HOST_UID:-}" ] && [ "${STRIX_HOST_UID}" != "0" ] '
+    "&& grep -q STRIX_HOST_UID /usr/local/bin/docker-entrypoint.sh 2>/dev/null; then "
+    '[ "$(id -u)" = "${STRIX_HOST_UID}" ] && [ -w /workspace ]; '
+    "else "
+    "[ -w /workspace ]; "
+    "fi"
+)
+
+
+async def _wait_for_workspace_ready(
+    session: Any,
+    *,
+    timeout_s: float = _WORKSPACE_READY_TIMEOUT_S,
+    poll_s: float = _WORKSPACE_READY_POLL_S,
+) -> None:
+    """Block until the sandbox user can write to ``/workspace``."""
+    deadline = time.monotonic() + timeout_s
+    last_detail = ""
+    while True:
+        result = await session.exec(
+            "sh",
+            "-c",
+            _WORKSPACE_READY_SCRIPT,
+            timeout=_WORKSPACE_READY_PROBE_TIMEOUT_S,
+        )
+        if result.ok():
+            return
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        last_detail = f"exit {result.exit_code}" + (f": {stderr}" if stderr else "")
+        if not await session.running():
+            raise RuntimeError(
+                f"Sandbox container exited before /workspace became writable ({last_detail})"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Timed out waiting for sandbox /workspace to become writable after "
+                f"{timeout_s:.0f}s ({last_detail})"
+            )
+        await asyncio.sleep(min(poll_s, remaining))
 
 
 async def _docker_backend(
@@ -47,7 +100,13 @@ async def _docker_backend(
     client.strix_bind_mounts = bind_mounts or []
     options = DockerSandboxClientOptions(image=image, exposed_ports=exposed_ports)
     session = await client.create(options=options, manifest=manifest)
-    await session.start()
+    try:
+        await session.start()
+        await _wait_for_workspace_ready(session)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await client.delete(session)
+        raise
     return client, session
 
 

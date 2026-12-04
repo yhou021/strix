@@ -17,6 +17,7 @@ from strix.runtime import session_manager
 from strix.runtime.backends import (
     _BACKENDS,
     _BIND_MOUNT_BACKENDS,
+    _wait_for_workspace_ready,
     backend_supports_bind_mounts,
     register_backend,
 )
@@ -552,3 +553,55 @@ def test_only_bind_mount_capable_backends_are_registered_as_such() -> None:
     finally:
         _BACKENDS.pop("e2b", None)
         _BIND_MOUNT_BACKENDS.discard("e2b")
+
+
+@pytest.mark.asyncio
+async def test_wait_for_workspace_ready_retries_until_writable() -> None:
+    """Blocks until the entrypoint UID remap finishes chowning /workspace."""
+
+    class _FlakyWorkspaceSession:
+        def __init__(self, failures: int) -> None:
+            self.failures = failures
+            self.calls = 0
+
+        async def exec(self, *argv: str, timeout: float | None = None) -> _ExecResult:
+            del argv, timeout
+            self.calls += 1
+            if self.calls <= self.failures:
+                return _ExecResult(exit_code=1)
+            return _ExecResult(exit_code=0)
+
+        async def running(self) -> bool:
+            return True
+
+    session = _FlakyWorkspaceSession(failures=3)
+    await _wait_for_workspace_ready(session, timeout_s=5.0, poll_s=0.01)
+    assert session.calls == 4
+
+
+@pytest.mark.asyncio
+async def test_wait_for_workspace_ready_fails_fast_when_container_exits() -> None:
+    class _DeadSession:
+        async def exec(self, *argv: str, timeout: float | None = None) -> _ExecResult:
+            del argv, timeout
+            return _ExecResult(exit_code=1, stderr=b"not writable")
+
+        async def running(self) -> bool:
+            return False
+
+    with pytest.raises(RuntimeError, match="exited before /workspace became writable"):
+        await _wait_for_workspace_ready(_DeadSession(), timeout_s=5.0, poll_s=0.01)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_workspace_ready_times_out() -> None:
+    class _ReadOnlySession:
+        async def exec(self, *argv: str, timeout: float | None = None) -> _ExecResult:
+            del argv, timeout
+            return _ExecResult(exit_code=1)
+
+        async def running(self) -> bool:
+            return True
+
+    with pytest.raises(RuntimeError, match="Timed out waiting for sandbox /workspace"):
+        await _wait_for_workspace_ready(_ReadOnlySession(), timeout_s=0.05, poll_s=0.01)
